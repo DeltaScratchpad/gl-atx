@@ -9,6 +9,8 @@ readonly EX_DEVICE=3
 readonly EX_COMM=4
 readonly EX_CANCELLED=5
 readonly EX_TIMEOUT=6
+# Seconds to wait for another gl-atx command to release the device.
+readonly lock_wait=10
 
 device="${GLATX_DEVICE:-/dev/ttyACM0}"
 command_name=""
@@ -296,16 +298,6 @@ if [[ "$command_name" != "completion" ]]; then
     emit_verbose "device=$device timeout=${timeout}s"
 fi
 
-if ((needs_serial)); then
-    if ! stty -F "$device" 115200 raw -echo -ixon -ixoff -hupcl 2>/dev/null; then
-        fail "could not configure $device; check that it is a serial device and you have permission" "$EX_DEVICE"
-    fi
-
-    if ! { exec 3<> "$device"; } 2>/dev/null; then
-        fail "cannot open $device; check permissions (the device is owned by root:dialout)" "$EX_DEVICE"
-    fi
-fi
-
 lock_key="${device//[^a-zA-Z0-9]/_}"
 if ((needs_serial)); then
     lock_root="/tmp"
@@ -333,15 +325,30 @@ if ((needs_serial)); then
         if ! exec 9>"$lock_file"; then
             fail "could not open device lock" "$EX_GENERAL"
         fi
-        if ! flock -n 9; then
-            fail "another gl-atx command is active for $device" "$EX_GENERAL"
-        fi
+        lock_deadline=$((SECONDS + lock_wait))
+        until flock -n 9; do
+            ((SECONDS < lock_deadline)) ||
+                fail "another gl-atx command is active for $device" "$EX_GENERAL"
+            sleep 0.1
+        done
     else
         lock_dir="$lock_root/gl-atx-${UID}-${lock_key}"
-        if ! mkdir -m 700 "$lock_dir" 2>/dev/null; then
-            fail "another gl-atx command or stale lock is present for $device" "$EX_GENERAL"
-        fi
+        lock_deadline=$((SECONDS + lock_wait))
+        until mkdir -m 700 "$lock_dir" 2>/dev/null; do
+            ((SECONDS < lock_deadline)) ||
+                fail "another gl-atx command is active for $device; if none is running, remove the stale lock: rmdir $lock_dir" "$EX_GENERAL"
+            sleep 0.1
+        done
         trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+    fi
+
+    # Touch the port only once the lock is held.
+    if ! stty -F "$device" 115200 raw -echo -ixon -ixoff -hupcl 2>/dev/null; then
+        fail "could not configure $device; check that it is a serial device and you have permission" "$EX_DEVICE"
+    fi
+
+    if ! { exec 3<> "$device"; } 2>/dev/null; then
+        fail "cannot open $device; check permissions (the device is owned by root:dialout)" "$EX_DEVICE"
     fi
 fi
 
@@ -351,11 +358,13 @@ send_command() {
     local prefix="RCV: ${request%% *}"
     local exact="RCV: $request"
     local line=""
+    local deadline=$((SECONDS + timeout))
 
     emit_verbose "sending: $request"
     printf '%s\n' "$request" >&3 || fail "write to $device failed" "$EX_COMM"
 
-    while IFS= read -r -t "$timeout" -u 3 line; do
+    # The deadline stops a board that keeps sending other lines from hanging us.
+    while ((SECONDS <= deadline)) && IFS= read -r -t "$timeout" -u 3 line; do
         line="${line%$'\r'}"
         if [[ "$line" == "$exact" || "$line" == "$prefix" ]]; then
             break
